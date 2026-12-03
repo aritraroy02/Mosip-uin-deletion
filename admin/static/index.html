@@ -29,6 +29,7 @@
     </label>
     <button type="submit">Search all</button>
   </form>
+  <span class="live" id="live" title="Connecting to the live change feed…">connecting</span>
   <button class="ghost" id="refresh" title="Re-read database list">Refresh</button>
 </header>
 
@@ -38,6 +39,10 @@
       <input type="search" id="table-filter" placeholder="Filter tables…" aria-label="Filter tables">
     </div>
     <nav id="db-list" class="db-list"><p class="muted pad">Loading…</p></nav>
+    <section class="feed" aria-label="Live changes">
+      <h4>Live changes</h4>
+      <ol id="feed"><li class="muted">Waiting for changes…</li></ol>
+    </section>
   </aside>
 
   <main class="main" id="main">

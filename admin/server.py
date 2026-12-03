@@ -2,9 +2,11 @@
 """
 Read-only web browser for the restored MOSIP Collab databases.
 
-Serves a small JSON API plus the static UI in ./static. Every connection is
-opened read-only with a statement timeout, so nothing here can modify or hang
-the restored data.
+Serves a small JSON API plus the static UI in ./static. Every browsing
+connection is opened read-only with a statement timeout, so nothing here can
+modify or hang the restored data. The one exception is the live change feed
+(see "live feed" below), which installs notification triggers in its own
+admin_live schema.
 
 Two things drive most of the design:
 
@@ -17,14 +19,18 @@ Two things drive most of the design:
     actually being viewed.
 """
 
+import bisect
 import json
 import mimetypes
 import os
+import queue
 import re
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote_plus
 
 import psycopg
 from minio import Minio
@@ -235,6 +241,210 @@ class ApiError(Exception):
         self.status = status
 
 
+# ------------------------------------------------------------------ live feed
+#
+# A deletion has to show up in the open browser within milliseconds, without
+# polling. Two push sources feed one Server-Sent Events stream (/api/events):
+#
+#   * Postgres: a statement-level trigger on every table calls pg_notify, and a
+#     LISTEN connection per database relays each notification. It is one NOTIFY
+#     per SQL statement, not per row, so a bulk delete costs one message.
+#   * MinIO: the bucket-notification stream (ListenBucketNotification) reports
+#     every object created or removed. The in-memory key index is patched in
+#     place, so bucket pages and sidebar counts stay exact without a re-list.
+#
+# The triggers are the only thing this tool writes. They live in their own
+# schema, admin_live: `python server.py --remove-live` drops that schema, and
+# with it the function and every trigger (DROP SCHEMA ... CASCADE).
+# ADMIN_LIVE=0 turns the feed off and leaves the databases untouched.
+
+LIVE_ENABLED = os.environ.get("ADMIN_LIVE", "1") != "0"
+LIVE_CHANNEL = "admin_live"
+LIVE_RESCAN_S = 30                # re-run the installer to cover new tables
+LIVE_RETRY_S = 3                  # back-off after a lost connection
+
+# Idempotent: only tables without the trigger get one, so re-running it every
+# LIVE_RESCAN_S is cheap and picks up tables a restore or a service created.
+# Each CREATE TRIGGER is attempted under a short lock timeout, so a busy table
+# (a restore in flight) is skipped this round instead of blocking.
+LIVE_INSTALL_SQL = """
+CREATE SCHEMA IF NOT EXISTS admin_live;
+CREATE OR REPLACE FUNCTION admin_live.notify() RETURNS trigger
+LANGUAGE plpgsql AS $fn$
+BEGIN
+    PERFORM pg_notify('admin_live', TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME || ' ' || TG_OP);
+    RETURN NULL;
+END
+$fn$;
+DO $do$
+DECLARE r record;
+BEGIN
+    SET LOCAL lock_timeout = '2s';
+    FOR r IN
+        SELECT n.nspname, c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r', 'p')
+          AND NOT c.relispartition
+          AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'admin_live')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND NOT EXISTS (SELECT 1 FROM pg_trigger t
+                          WHERE t.tgrelid = c.oid AND t.tgname = 'admin_live_notify')
+    LOOP
+        BEGIN
+            EXECUTE format('CREATE TRIGGER admin_live_notify '
+                           'AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %I.%I '
+                           'FOR EACH STATEMENT EXECUTE FUNCTION admin_live.notify()',
+                           r.nspname, r.relname);
+        EXCEPTION WHEN lock_not_available THEN
+            NULL;
+        END;
+    END LOOP;
+END
+$do$;
+"""
+
+_subscribers = set()              # one queue per open /api/events stream
+_sub_lock = threading.Lock()
+_live_status = {}                 # source ("mosip_idrepo", "minio:landing-zone") -> bool
+
+
+def publish(event):
+    event["at"] = round(time.time() * 1000)
+    data = json.dumps(event, default=str)
+    with _sub_lock:
+        subscribers = list(_subscribers)
+    for q in subscribers:
+        try:
+            q.put_nowait(data)
+        except queue.Full:
+            pass                  # a stalled browser tab must not block the feed
+
+
+def set_live_status(source, online):
+    if _live_status.get(source) != online:
+        _live_status[source] = online
+        publish({"type": "status", "source": source, "live": online})
+
+
+def writable_connection(db):
+    return psycopg.connect(host=PGHOST, port=DATABASES[db], dbname=db,
+                           user=PGUSER, password=PGPASSWORD,
+                           connect_timeout=4, autocommit=True)
+
+
+def listen_database(db):
+    """Relay every admin_live NOTIFY from one database, reconnecting forever."""
+    while True:
+        try:
+            with writable_connection(db) as conn:
+                conn.execute(LIVE_INSTALL_SQL)
+                conn.execute("LISTEN " + LIVE_CHANNEL)
+                set_live_status(db, True)
+                while True:
+                    for note in conn.notifies(timeout=LIVE_RESCAN_S):
+                        name, _, op = note.payload.partition(" ")
+                        publish({"type": "table", "db": db, "name": name, "op": op})
+                    conn.execute(LIVE_INSTALL_SQL)
+        except Exception:                             # noqa: BLE001
+            set_live_status(db, False)
+            time.sleep(LIVE_RETRY_S)
+
+
+def patch_object_index(bucket, key, size, modified, removed):
+    """
+    Apply one MinIO event to the in-memory key index.
+
+    Copy-on-write: readers may be iterating the current list, so a new list
+    replaces it rather than the old one being mutated. Returns the bucket's new
+    totals, or None when the bucket has not been indexed yet (its first read
+    lists it fresh anyway).
+    """
+    with _minio_lock:
+        objs = _objects.get(bucket)
+        if objs is None:
+            return None
+        i = bisect.bisect_left(objs, key, key=lambda o: o["key"])
+        present = i < len(objs) and objs[i]["key"] == key
+        if removed:
+            if present:
+                objs = objs[:i] + objs[i + 1:]
+        else:
+            entry = {"key": key, "size": size or 0, "modified": modified}
+            objs = objs[:i] + [entry] + objs[i + (1 if present else 0):]
+        _objects[bucket] = objs
+        return {"objects": len(objs), "bytes": sum(o["size"] for o in objs)}
+
+
+def listen_bucket(bucket):
+    """Relay MinIO object created/removed events for one bucket, forever."""
+    client = Minio(MINIO_ENDPOINT, access_key=MINIO_ACCESS_KEY,
+                   secret_key=MINIO_SECRET_KEY, secure=False)
+    source = "minio:" + bucket
+    while True:
+        try:
+            with client.listen_bucket_notification(
+                    bucket, events=("s3:ObjectCreated:*", "s3:ObjectRemoved:*")) as events:
+                set_live_status(source, True)
+                for event in events:
+                    for rec in event.get("Records") or []:
+                        obj = rec.get("s3", {}).get("object", {})
+                        key = unquote_plus(obj.get("key", ""))
+                        removed = rec.get("eventName", "").startswith("s3:ObjectRemoved")
+                        totals = patch_object_index(bucket, key, obj.get("size"),
+                                                    rec.get("eventTime"), removed)
+                        publish({"type": "object", "bucket": bucket, "key": key,
+                                 "op": "removed" if removed else "created",
+                                 **(totals or {})})
+        except Exception:                             # noqa: BLE001
+            set_live_status(source, False)
+            time.sleep(LIVE_RETRY_S)
+
+
+def watch_buckets():
+    """Start one listener per bucket, including buckets created later."""
+    started = set()
+    while True:
+        try:
+            for name in bucket_names():
+                if name not in started:
+                    started.add(name)
+                    threading.Thread(target=listen_bucket, args=(name,),
+                                     daemon=True, name="live-" + name).start()
+        except ApiError:
+            set_live_status("minio", False)
+        time.sleep(LIVE_RESCAN_S)
+
+
+def start_live_feed():
+    for db in DATABASES:
+        threading.Thread(target=listen_database, args=(db,), daemon=True,
+                         name="live-" + db).start()
+    threading.Thread(target=watch_buckets, daemon=True, name="live-minio").start()
+
+
+def remove_live_feed():
+    """Drop the admin_live schema (function and every trigger) everywhere."""
+    for db in DATABASES:
+        try:
+            with writable_connection(db) as conn:
+                conn.execute("DROP SCHEMA IF EXISTS admin_live CASCADE")
+            print("removed live triggers from " + db)
+        except psycopg.Error as exc:
+            print("could not reach " + db + ": " + str(exc).strip())
+
+
+def exact_count(db, schema, table):
+    """Exact row count for one table, bounded so a huge table cannot stall."""
+    try:
+        with connect(db, 3000) as conn, conn.cursor() as cur:
+            cur.execute(sql.SQL("SELECT count(*) FROM {t}").format(
+                t=qualified(schema, table)))
+            return cur.fetchone()[0]
+    except psycopg.errors.QueryCanceled:
+        return None
+
+
 def connect(db, timeout_ms=STATEMENT_TIMEOUT_MS):
     if db not in DATABASES:
         raise ApiError("unknown database " + repr(db), 404)
@@ -394,10 +604,20 @@ def where_clause(cols, term, deep=False, mode="contains"):
         targets = exact_targets(cols, term)
         if not targets:
             return None, []
+        # MOSIP stores hashes in uppercase hex, but people paste them in either
+        # case. Matching the term as typed plus its upper- and lowercase forms
+        # keeps every comparison a plain equality, so the indexes still apply
+        # (lower(col) = ... would force a full scan).
+        variants = list(dict.fromkeys([term, term.upper(), term.lower()]))
         parts, params = [], []
         for c in targets:
-            parts.append(sql.SQL("{c} = %s").format(c=sql.Identifier(c["name"])))
-            params.append(int(term) if c["udt"] in NUMERIC else term)
+            if c["udt"] in NUMERIC:
+                parts.append(sql.SQL("{c} = %s").format(c=sql.Identifier(c["name"])))
+                params.append(int(term))
+                continue
+            for v in variants:
+                parts.append(sql.SQL("{c} = %s").format(c=sql.Identifier(c["name"])))
+                params.append(v)
         return sql.SQL(" OR ").join(parts), params
 
     targets = searchable(cols, deep)
@@ -638,7 +858,50 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:                      # noqa: BLE001
             self._json({"error": type(exc).__name__ + ": " + str(exc)}, 500)
 
+    def _events(self):
+        """
+        Server-Sent Events: one long-lived response per browser tab.
+
+        Starts with a snapshot of which sources are live, then relays every
+        published change. A comment line every 15 s keeps proxies and the
+        browser from treating an idle stream as dead.
+        """
+        q = queue.Queue(maxsize=2000)
+        with _sub_lock:
+            _subscribers.add(q)
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            hello = json.dumps({"type": "hello", "enabled": LIVE_ENABLED,
+                                "sources": dict(_live_status)})
+            self.wfile.write(("retry: 1000\n\ndata: " + hello + "\n\n").encode())
+            self.wfile.flush()
+            while True:
+                try:
+                    data = q.get(timeout=15)
+                    self.wfile.write(("data: " + data + "\n\n").encode())
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            with _sub_lock:
+                _subscribers.discard(q)
+
     def _api(self, route, params):
+        if route == "/api/events":
+            return self._events()
+
+        if route == "/api/count":
+            db = one(params, "db")
+            schema, table = require_name(params, "schema"), require_name(params, "table")
+            return self._json({"db": db, "name": schema + "." + table,
+                               "count": exact_count(db, schema, table)})
+
         if route == "/api/overview":
             payload = {"databases": overview()}
             try:
@@ -734,10 +997,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if "--remove-live" in sys.argv:
+        return remove_live_feed()
     port = int(os.environ.get("ADMIN_PORT", "8090"))
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print("MOSIP data admin  ->  http://127.0.0.1:" + str(port))
     print("databases: " + ", ".join(DATABASES))
+    if LIVE_ENABLED:
+        start_live_feed()
+        print("live feed: on (ADMIN_LIVE=0 to disable, --remove-live to uninstall)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

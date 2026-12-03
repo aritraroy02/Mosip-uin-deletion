@@ -48,11 +48,44 @@ where it is binary.
 `…more` link; binary columns render as `<n> bytes: <hex>`. Clicking either opens
 the full value (32 KB of hex for binary).
 
+**Live changes.** Every change shows up in the open browser within
+milliseconds, with no refresh or polling. When a deletion runs, the open table
+or bucket re-renders, the changed tables' sidebar counts switch to exact
+figures and flash, and the *Live changes* panel lists each table and bucket
+touched, with a millisecond timestamp. The **live** badge in the top bar shows
+whether every database and bucket is connected. Measured end to end, from a
+committed change to the browser, it takes 9–30 ms for Postgres and 10–21 ms for
+MinIO.
+
 ## Why it is built this way
 
-**Nothing here can write.** Every connection sets
+**Browsing never writes.** Every browsing connection sets
 `default_transaction_read_only` and a statement timeout, so a stray query can
 neither modify data nor pin a connection open.
+
+**Live changes are pushed, not polled.** Polling cannot meet "within
+milliseconds" without hammering 2 M-row tables, and Postgres's own statistics
+lag by up to 10 s. Instead:
+
+- *Postgres:* on start, the server installs a statement-level trigger
+  (`admin_live_notify`) on every table, which calls `pg_notify`. One
+  `LISTEN` connection per database relays the notifications. That is one
+  message per SQL statement, not per row, so a bulk delete costs one message.
+  The installer re-runs every 30 s, so it covers tables that a restore or a
+  service creates later.
+- *MinIO:* one `ListenBucketNotification` stream per bucket. Each event patches
+  the in-memory key index, so counts stay exact without re-listing 39k keys.
+- *Browser:* both feed one Server-Sent Events stream, `/api/events`. Bursts are
+  coalesced over 40 ms, so a deletion re-renders each view once.
+
+The triggers are the only thing this tool writes. They live in their own
+schema, `admin_live`. `python server.py --remove-live` drops that schema, and
+with it every trigger. `ADMIN_LIVE=0` turns the feed off and leaves the
+databases untouched.
+
+MinIO's current development source accepts notification subscriptions but
+never sends an event, so `docker/minio/Dockerfile` pins a release that does
+(`RELEASE.2025-10-15T17-29-55Z`).
 
 **Binary columns are never selected raw.** `ida.identity_cache` carries roughly
 1.5 MB of biometric `bytea` per row; a 50-row page would otherwise be ~75 MB.
@@ -101,5 +134,10 @@ is slower while a restore is running and competing for the disk.
 Row counts in the sidebar are planner estimates (instant); the exact count is
 computed for the table actually open.
 
-The object index is a snapshot taken when the server first reads a bucket. Hit
-**Refresh** to rebuild it after anything writes to MinIO.
+The object index is built when the server first reads a bucket. After that,
+the live feed keeps it current. **Refresh** rebuilds it from scratch, for
+example if the feed was offline while something wrote to MinIO.
+
+The live triggers fire on every statement, including ones that change no rows,
+so a `DELETE … WHERE false` still appears in the feed. If a restore re-creates
+a table, that table has no trigger until the next 30 s re-scan.

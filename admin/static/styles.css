@@ -118,6 +118,57 @@ button.ghost {
 button.ghost:hover { background: var(--line-2); filter: none; }
 button:disabled { opacity: .45; cursor: default; filter: none; }
 
+/* ---------- live feed ---------- */
+
+.live {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--ink-2); white-space: nowrap;
+}
+
+.live::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warn);
+}
+
+.live.on { color: var(--ok); }
+.live.on::before { background: var(--ok); animation: pulse 2s ease-in-out infinite; }
+.live.off::before { background: var(--bad); }
+
+@keyframes pulse { 50% { opacity: .35; } }
+
+.feed {
+  flex: 0 0 auto; max-height: 34%;
+  display: flex; flex-direction: column;
+  border-top: 1px solid var(--line);
+}
+
+.feed h4 {
+  margin: 0; padding: 8px 12px 4px;
+  font-size: 10.5px; font-weight: 650; text-transform: uppercase;
+  letter-spacing: .06em; color: var(--ink-2);
+}
+
+.feed ol { list-style: none; margin: 0; padding: 0 0 8px; overflow-y: auto; }
+
+.feed li {
+  display: flex; gap: 6px; align-items: baseline;
+  padding: 3px 12px; font-family: var(--mono); font-size: 10.5px;
+}
+
+.feed li.muted { font-family: var(--sans); }
+.feed .t { color: var(--ink-2); flex: 0 0 auto; }
+.feed .op { font-weight: 650; flex: 0 0 auto; }
+.feed .op.del { color: var(--bad); }
+.feed .op.add { color: var(--ok); }
+.feed .op.upd { color: var(--warn); }
+.feed .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.flash { animation: flash 1.4s ease-out; }
+
+@keyframes flash {
+  0% { background: color-mix(in srgb, var(--bad) 28%, transparent); }
+  100% { background: transparent; }
+}
+
 /* ---------- layout ---------- */
 
 .layout { display: flex; flex: 1 1 auto; min-height: 0; }

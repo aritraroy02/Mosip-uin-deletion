@@ -37,6 +37,18 @@ const show = (id) => {
 
 const fail = (err) => { $('error-text').textContent = String(err.message || err); show('error-view'); };
 
+/* Flash an element that a live change touched. The sidebar is rebuilt on every
+   render, so a negative delay resumes the animation instead of restarting it. */
+const FLASH_MS = 1400;
+const flash = (el, at) => {
+  const age = Date.now() - (at || 0);
+  if (age >= FLASH_MS) return;
+  el.classList.remove('flash');
+  void el.offsetWidth;            // restart the animation on a reused element
+  el.classList.add('flash');
+  el.style.animationDelay = `-${age}ms`;
+};
+
 /* ---------------- sidebar ---------------- */
 
 async function loadOverview(refresh) {
@@ -79,8 +91,9 @@ function renderSidebar() {
         const btn = document.createElement('button');
         btn.className = 'tbl' + (state.db === db.database && state.table === t.table ? ' active' : '');
         btn.innerHTML = `<span>${t.name}</span><span class="n">${fmt(t.estimated_rows)}</span>`;
-        btn.title = `${t.name} — ~${fmt(t.estimated_rows)} rows, ${bytes(t.bytes)}`;
+        btn.title = `${t.name} — ${t.exact ? '' : '~'}${fmt(t.estimated_rows)} rows, ${bytes(t.bytes)}`;
         btn.onclick = () => openTable(db.database, t.schema, t.table);
+        flash(btn, t.flashAt);
         group.appendChild(btn);
       }
     }
@@ -124,6 +137,7 @@ function renderBuckets(list, filter) {
       btn.innerHTML = `<span>${b.bucket}</span><span class="n">${fmt(b.objects)}</span>`;
       btn.title = `${b.bucket} \u2014 ${fmt(b.objects)} objects, ${bytes(b.bytes)}`;
       btn.onclick = () => openBucket(b.bucket);
+      flash(btn, b.flashAt);
       group.appendChild(btn);
     }
     if (!matching.length) {
@@ -147,17 +161,24 @@ async function openBucket(bucket) {
   await loadObjects();
 }
 
-async function loadObjects() {
+/* silent: a live refresh -- no "Loading" flicker, and step back a page if the
+   one on screen was emptied by the change. */
+async function loadObjects(silent) {
   show('bucket-view');
   $('bucket-title').textContent = state.bucket;
-  $('bucket-meta').textContent = 'Loading\u2026';
+  if (!silent) $('bucket-meta').textContent = 'Loading\u2026';
   try {
     const data = await api('/api/objects', {
       bucket: state.bucket, q: state.oq, page: state.opage, size: state.osize,
     });
+    if (silent && !data.objects.length && state.opage > 0) {
+      state.opage--;
+      return loadObjects(true);
+    }
     renderObjects(data);
+    if (silent) flash($('bucket-meta'), Date.now());
   } catch (err) {
-    fail(err);
+    if (!silent) fail(err);
   }
 }
 
@@ -274,10 +295,10 @@ async function openTable(db, schema, table) {
   await loadRows();
 }
 
-async function loadRows() {
+async function loadRows(silent) {
   show('table-view');
   $('table-title').textContent = `${state.schema}.${state.table}`;
-  $('table-meta').textContent = 'Loading…';
+  if (!silent) $('table-meta').textContent = 'Loading…';
   try {
     const data = await api('/api/rows', {
       db: state.db, schema: state.schema, table: state.table,
@@ -285,10 +306,15 @@ async function loadRows() {
       sort: state.sort, dir: state.dir, deep: state.deep ? 1 : '',
       mode: state.mode,
     });
+    if (silent && !data.rows.length && state.page > 0) {
+      state.page--;
+      return loadRows(true);
+    }
     state.columns = data.columns;
     renderGrid(data);
+    if (silent) flash($('table-meta'), Date.now());
   } catch (err) {
-    fail(err);
+    if (!silent) fail(err);
   }
 }
 
@@ -461,6 +487,135 @@ function renderSearch(data) {
   }
 }
 
+/* ---------------- live updates ---------------- */
+
+/* The server pushes one event per changed table (per SQL statement) and per
+   changed object. Bursts -- a deletion touches dozens of tables and objects --
+   are coalesced over a few tens of milliseconds, so each view re-renders once. */
+const LIVE_COALESCE_MS = 40;
+const FEED_MAX = 60;
+const live = { sources: {}, rowsTimer: null, objTimer: null, sideTimer: null, counts: new Map() };
+
+const isViewing = (id) => !$(id).hidden;
+
+function setLiveBadge(connected) {
+  const el = $('live');
+  const sources = Object.entries(live.sources);
+  const down = sources.filter(([, on]) => !on).map(([s]) => s);
+  el.className = 'live ' + (connected ? 'on' : 'off');
+  el.textContent = connected ? (down.length ? `live · ${down.length} offline` : 'live') : 'reconnecting…';
+  el.title = connected
+    ? `Live change feed: ${sources.length - down.length} of ${sources.length} sources connected` +
+      (down.length ? `\nnot connected: ${down.join(', ')}` : '')
+    : 'Live change feed disconnected — reconnecting';
+}
+
+const OPS = {
+  DELETE: ['del', 'DEL'], TRUNCATE: ['del', 'TRUNC'], removed: ['del', 'DEL'],
+  INSERT: ['add', 'INS'], created: ['add', 'ADD'], UPDATE: ['upd', 'UPD'],
+};
+
+/* One feed line per (op, target); repeats within 2 s bump a counter instead of
+   adding lines, so a 21-object packet delete reads as one entry. */
+function logFeed(op, target, detail) {
+  const list = $('feed');
+  if (list.firstElementChild && list.firstElementChild.classList.contains('muted')) {
+    list.replaceChildren();
+  }
+  const id = op + '|' + target;
+  const first = list.firstElementChild;
+  const now = new Date();
+  if (first && first.dataset.id === id && now - Number(first.dataset.at) < 2000) {
+    const n = Number(first.dataset.n) + 1;
+    first.dataset.n = n;
+    first.dataset.at = now.getTime();
+    first.querySelector('.what').textContent = `${target} ×${n}`;
+    flash(first, Date.now());
+    return;
+  }
+  const [cls, label] = OPS[op] || ['upd', op];
+  const li = document.createElement('li');
+  li.dataset.id = id;
+  li.dataset.n = 1;
+  li.dataset.at = now.getTime();
+  li.title = detail || target;
+  li.innerHTML = `<span class="t"></span><span class="op ${cls}">${label}</span><span class="what"></span>`;
+  li.querySelector('.t').textContent =
+    now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+  li.querySelector('.what').textContent = target;
+  list.prepend(li);
+  flash(li, Date.now());
+  while (list.children.length > FEED_MAX) list.lastElementChild.remove();
+}
+
+const renderSidebarSoon = () => {
+  clearTimeout(live.sideTimer);
+  live.sideTimer = setTimeout(renderSidebar, LIVE_COALESCE_MS);
+};
+
+/* Sidebar counts are planner estimates, which a DELETE does not move. A table
+   that changed gets its exact count fetched instead (bounded server-side). */
+function refreshCount(db, name) {
+  const tables = state.tables[db];
+  const t = tables && tables.find((x) => x.name === name);
+  if (!t) return;
+  const key = db + '|' + name;
+  clearTimeout(live.counts.get(key));
+  live.counts.set(key, setTimeout(async () => {
+    live.counts.delete(key);
+    try {
+      const { count } = await api('/api/count', { db, schema: t.schema, table: t.table });
+      if (count !== null) { t.estimated_rows = count; t.exact = true; }
+    } catch (err) { /* table dropped or db gone: keep the old figure */ }
+    t.flashAt = Date.now();
+    renderSidebarSoon();
+  }, LIVE_COALESCE_MS));
+}
+
+function onTableChange(ev) {
+  logFeed(ev.op, ev.name, `${ev.db} · ${ev.name}`);
+  refreshCount(ev.db, ev.name);
+  if (isViewing('table-view') && state.db === ev.db && `${state.schema}.${state.table}` === ev.name) {
+    clearTimeout(live.rowsTimer);
+    live.rowsTimer = setTimeout(() => loadRows(true), LIVE_COALESCE_MS);
+  }
+}
+
+function onObjectChange(ev) {
+  logFeed(ev.op, ev.bucket, `${ev.bucket}/${ev.key}`);
+  const b = state.buckets.find((x) => x.bucket === ev.bucket);
+  if (b) {
+    if (ev.objects !== undefined) { b.objects = ev.objects; b.bytes = ev.bytes; }
+    b.flashAt = Date.now();
+    renderSidebarSoon();
+  }
+  if (isViewing('bucket-view') && state.bucket === ev.bucket) {
+    clearTimeout(live.objTimer);
+    live.objTimer = setTimeout(() => loadObjects(true), LIVE_COALESCE_MS);
+  }
+}
+
+function connectLive() {
+  const es = new EventSource('/api/events');   // reconnects by itself
+  es.onopen = () => setLiveBadge(true);
+  es.onerror = () => setLiveBadge(false);
+  es.onmessage = (msg) => {
+    const ev = JSON.parse(msg.data);
+    if (ev.type === 'hello') {
+      live.sources = ev.sources || {};
+      if (!ev.enabled) { $('live').className = 'live off'; $('live').textContent = 'live off'; return; }
+      setLiveBadge(true);
+    } else if (ev.type === 'status') {
+      live.sources[ev.source] = ev.live;
+      setLiveBadge(true);
+    } else if (ev.type === 'table') {
+      onTableChange(ev);
+    } else if (ev.type === 'object') {
+      onObjectChange(ev);
+    }
+  };
+}
+
 /* ---------------- wiring ---------------- */
 
 const debounce = (fn, ms) => {
@@ -530,3 +685,4 @@ $('modal').onclick = (e) => { if (e.target === $('modal')) $('modal').hidden = t
 document.onkeydown = (e) => { if (e.key === 'Escape') $('modal').hidden = true; };
 
 loadOverview().catch(fail);
+connectLive();

@@ -7,7 +7,9 @@ import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ResourceLoader;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
@@ -53,7 +55,9 @@ public class EsignetClient {
     private final DeletionProperties props;
     private final ResourceLoader resourceLoader;
     private final JdbcTemplate mockIdentity;
+    private final JdbcTemplate esignetDb;
     private final ConsoleAudit console;
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final RestClient http = RestClient.create();
     private PrivateKey rpKey;
 
@@ -63,6 +67,7 @@ public class EsignetClient {
         this.resourceLoader = resourceLoader;
         this.console = console;
         this.mockIdentity = db.has("mockidentity") ? db.db("mockidentity") : null;
+        this.esignetDb = db.has("esignet") ? db.db("esignet") : null;
     }
 
     @PostConstruct
@@ -124,15 +129,24 @@ public class EsignetClient {
 
     /** The first identifier userinfo will give us: individual_id, uin, then sub. */
     private String fetchSubject(String accessToken) {
-        String userInfoJwt;
+        ResponseEntity<String> response;
         try {
-            userInfoJwt = http.get().uri(props.getEsignet().getUserinfoUrl())
+            response = http.get().uri(props.getEsignet().getUserinfoUrl())
                     .header("Authorization", "Bearer " + accessToken)
-                    .retrieve().body(String.class);
+                    .retrieve().toEntity(String.class);
         } catch (Exception e) {
             throw new EsignetException("/userinfo call failed: " + e.getMessage());
         }
-        console.userinfo(props.getEsignet().getUserinfoUrl(), RsaSigner.decodeClaims(userInfoJwt));
+        String userInfoJwt = response.getBody();
+        if (userInfoJwt == null) {
+            throw new EsignetException("/userinfo returned an empty body");
+        }
+        if (console.enabled()) {
+            console.userinfo(props.getEsignet().getUserinfoUrl(),
+                    response.getStatusCode().value(),
+                    String.valueOf(response.getHeaders().getContentType()),
+                    userInfoJwt, registeredClaims());
+        }
         for (String claim : List.of("individual_id", "uin", "sub")) {
             String v = RsaSigner.claim(userInfoJwt, claim);
             if (v != null) {
@@ -140,6 +154,25 @@ public class EsignetClient {
             }
         }
         throw new EsignetException("/userinfo carried no usable identifier");
+    }
+
+    /**
+     * The claims this client is registered for in eSignet (client_detail.claims),
+     * shown beside what was actually released. Display only: null whenever the
+     * eSignet database is not configured or cannot be read.
+     */
+    private List<String> registeredClaims() {
+        if (esignetDb == null) {
+            return null;
+        }
+        try {
+            String json = esignetDb.queryForObject(
+                    "SELECT claims FROM esignet.client_detail WHERE id = ?",
+                    String.class, props.getEsignet().getClientId());
+            return json == null ? null : List.of(JSON.readValue(json, String[].class));
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** psu_token -> individual_id, read from the identity system's own record. */

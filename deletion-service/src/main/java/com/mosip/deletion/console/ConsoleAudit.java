@@ -2,6 +2,7 @@ package com.mosip.deletion.console;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mosip.deletion.config.DeletionProperties;
 import com.mosip.deletion.model.DeletionResult;
 import com.mosip.deletion.model.ModuleResult;
@@ -97,46 +98,97 @@ public class ConsoleAudit {
         }
     }
 
+    /** True when the trail is printed, so callers can skip work done only for it. */
+    public boolean enabled() {
+        return on();
+    }
+
     /**
-     * Every claim eSignet returned, one per line. This is the answer to "what
-     * does eSignet actually give us after the user authenticates".
+     * The userinfo response, shown the way Postman shows a response: what was
+     * sent, the status line, then the body as indented JSON.
+     *
+     * The body is exactly what the identity system released, nothing more.
+     * mock-identity-system builds it in kycExchange from the claims the resident
+     * consented to, and only for fields in its identity-openid-claims-mapping, so
+     * stored fields such as the PIN never appear. The stored identity record
+     * itself is deliberately not printed. The footer compares the release with
+     * the claims this client is registered for, which is the answer to "what is
+     * this login allowed to give us".
+     *
+     * @param jwt        the raw userinfo response (a signed JWT)
+     * @param registered the claims this client may request, or null if unknown
      */
-    public void userinfo(String url, String claimsJson) {
+    public void userinfo(String url, int status, String contentType, String jwt,
+                         List<String> registered) {
         if (!on()) return;
         try {
             StringBuilder b = new StringBuilder();
             section(b, "2", "USERINFO   GET " + path(url));
-            field(b, "sent", "Authorization: Bearer <access_token>");
-            b.append(String.format("      %-20s :%n", "<- claims returned"));
-            JsonNode parsed;
-            try {
-                parsed = mapper.readTree(claimsJson);
-            } catch (Exception e) {
-                parsed = null;
-            }
-            final JsonNode node = parsed;      // the lambda below needs it final
-            if (node == null || !node.fieldNames().hasNext()) {
-                b.append("          (no readable claims)\n");
-            } else {
-                List<String> identity = new ArrayList<>();
-                List<String> protocolOnly = new ArrayList<>();
-                node.fieldNames().forEachRemaining(name ->
-                        (PROTOCOL_CLAIMS.contains(name) ? protocolOnly : identity).add(name));
+            field(b, "Request", "Authorization: Bearer <access_token>");
+            String alg = jwtPart(jwt, 0).path("alg").asText("?");
+            field(b, "Response", status + " " + reason(status) + "   "
+                    + (contentType == null ? "" : contentType) + "   signed JWT, alg " + alg);
 
-                // Identity claims first: these are the resident's own data, the
-                // thing the consent screen was actually asking about.
-                for (String name : identity) {
-                    claimLines(b, name, node.get(name));
-                }
-                for (String name : protocolOnly) {
-                    claimLines(b, name, node.get(name));
-                }
-                b.append(String.format("      %-20s : %d identity, %d protocol%n",
-                        "claim count", identity.size(), protocolOnly.size()));
+            JsonNode claims = jwtPart(jwt, 1);
+            if (!claims.isObject() || !claims.fieldNames().hasNext()) {
+                b.append("      (no readable claims)\n");
+                print(b);
+                return;
+            }
+
+            // Identity claims first, in the order released, then OIDC bookkeeping.
+            ObjectNode body = mapper.createObjectNode();
+            List<String> released = new ArrayList<>();
+            claims.fieldNames().forEachRemaining(n -> {
+                if (!PROTOCOL_CLAIMS.contains(n)) { released.add(n); body.set(n, readable(claims.get(n))); }
+            });
+            claims.fieldNames().forEachRemaining(n -> {
+                if (PROTOCOL_CLAIMS.contains(n)) body.set(n, readable(claims.get(n)));
+            });
+
+            b.append("      Body (decoded payload, released by mock-identity-system):\n");
+            for (String line : mapper.writerWithDefaultPrettyPrinter()
+                    .writeValueAsString(body).split("\\R")) {
+                b.append("      ").append(line).append('\n');
+            }
+
+            if (registered != null) {
+                List<String> notReleased = new ArrayList<>(registered);
+                notReleased.removeAll(released);
+                field(b, "allowed for client", String.join(", ", registered)
+                        + "  (" + registered.size() + ")");
+                field(b, "released", String.join(", ", released) + "  (" + released.size() + ")");
+                field(b, "not released", notReleased.isEmpty() ? "none"
+                        : String.join(", ", notReleased) + "  (not consented, or empty in the identity)");
+            } else {
+                field(b, "released", String.join(", ", released) + "  (" + released.size() + ")");
             }
             print(b);
         } catch (Throwable ignore) {
         }
+    }
+
+    /** One part of a compact JWT (0 = header, 1 = payload) as JSON, or an empty object. */
+    private JsonNode jwtPart(String jwt, int index) {
+        try {
+            String[] parts = jwt.split("\\.");
+            return mapper.readTree(java.util.Base64.getUrlDecoder().decode(parts[index]));
+        } catch (Exception e) {
+            return mapper.createObjectNode();
+        }
+    }
+
+    /** A claim value fit for the terminal: an encoded photo is described, not dumped. */
+    private JsonNode readable(JsonNode v) {
+        if (v != null && v.isTextual() && v.asText().startsWith("data:image")) {
+            return mapper.getNodeFactory().textNode("<encoded photo, " + v.asText().length() + " chars>");
+        }
+        return v;
+    }
+
+    private static String reason(int status) {
+        org.springframework.http.HttpStatus s = org.springframework.http.HttpStatus.resolve(status);
+        return s == null ? "" : s.getReasonPhrase();
     }
 
     /**
@@ -145,48 +197,6 @@ public class ConsoleAudit {
      */
     private static final List<String> PROTOCOL_CLAIMS =
             List.of("sub", "iss", "aud", "exp", "iat", "nbf", "jti", "auth_time", "azp", "at_hash");
-
-    /**
-     * Render one claim. A claim is not always a string: `address` arrives as a
-     * nested object and some claims arrive as arrays, and asText() returns an
-     * empty string for both -- so those used to print blank, which is exactly
-     * the data an operator most wants to see. Objects are flattened one field
-     * per line, arrays are joined, and a value too big to read (an encoded
-     * photo runs to tens of thousands of characters) is described instead of
-     * being truncated into meaningless noise.
-     */
-    private void claimLines(StringBuilder b, String name, JsonNode value) {
-        if (value == null || value.isNull()) {
-            b.append(String.format("          %-18s : (null)%n", name));
-            return;
-        }
-        if (value.isObject()) {
-            b.append(String.format("          %-18s :%n", name));
-            value.fieldNames().forEachRemaining(sub ->
-                    b.append(String.format("            %-16s : %s%n", sub, scalar(value.get(sub)))));
-            return;
-        }
-        if (value.isArray()) {
-            List<String> parts = new ArrayList<>();
-            value.forEach(item -> parts.add(scalar(item)));
-            b.append(String.format("          %-18s : [%s]%n", name, String.join(", ", parts)));
-            return;
-        }
-        b.append(String.format("          %-18s : %s%n", name, scalar(value)));
-    }
-
-    /** One claim value as readable text, with oversized blobs described. */
-    private String scalar(JsonNode v) {
-        if (v == null || v.isNull()) return "(null)";
-        String s = v.isValueNode() ? v.asText() : v.toString();
-        if (s.startsWith("data:image")) {
-            return "<encoded photo, " + s.length() + " chars>";
-        }
-        if (s.length() > 60) {
-            return s.substring(0, 45) + "... (" + s.length() + " chars)";
-        }
-        return s;
-    }
 
     /** Where the plain UIN finally came from, and what it is. */
     public void uinResolved(String uin, String source) {

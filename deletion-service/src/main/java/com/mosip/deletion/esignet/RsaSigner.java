@@ -63,19 +63,6 @@ public final class RsaSigner {
         }
     }
 
-    /** Decodes a JWS payload to its JSON claims, for logging during a deletion. */
-    public static String decodeClaims(String jwt) {
-        try {
-            String[] parts = jwt.split("\\.");
-            if (parts.length < 2) {
-                return "<not a JWT>";
-            }
-            return new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "<undecodable>";
-        }
-    }
-
     private static String encode(Map<String, Object> m) throws Exception {
         return B64URL.encodeToString(MAPPER.writeValueAsBytes(m));
     }

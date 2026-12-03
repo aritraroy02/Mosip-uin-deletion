@@ -23,5 +23,5 @@ check pg-ida        mosip_ida
 echo "=== minio ==="
 docker run --rm --network mosip-collab_default \
   -e MC_USER="${MINIO_ROOT_USER:-minioadmin}" -e MC_PASS="${MINIO_ROOT_PASSWORD:-minioadmin}" \
-  --entrypoint sh minio/mc -c \
+  --entrypoint sh mosip-collab/minio:local -c \
   'mc alias set local http://minio:9000 "$MC_USER" "$MC_PASS" >/dev/null; mc ls local' 2>&1

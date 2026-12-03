@@ -33,7 +33,7 @@ docker run --rm \
   -v "$SCRATCH:/work" \
   -e MC_USER="${MINIO_ROOT_USER:-minioadmin}" \
   -e MC_PASS="${MINIO_ROOT_PASSWORD:-minioadmin}" \
-  --entrypoint sh minio/mc -c '
+  --entrypoint sh mosip-collab/minio:local -c '
     set -e
     mc alias set local http://minio:9000 "$MC_USER" "$MC_PASS" >/dev/null
     for d in /work/*/; do

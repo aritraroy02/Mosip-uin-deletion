@@ -138,8 +138,11 @@ services:
       - "${DUMPS_DIR:-./dumps}:/dumps:ro"
       - pg-audit-data:/var/lib/postgresql/data
 
+  # Built locally from MinIO's open-source code: the official minio/minio
+  # image is no longer published (see minio/Dockerfile).
   minio:
-    image: minio/minio:latest
+    build: ./minio
+    image: mosip-collab/minio:local
     container_name: mosip-minio
     restart: unless-stopped
     command: server /data --console-address ":9011"

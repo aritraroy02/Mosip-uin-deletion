@@ -31,6 +31,12 @@ docker compose up -d
 ./verify.sh              # row counts per table + bucket listing
 ```
 
+MinIO no longer publishes free container images (`minio/minio` and `minio/mc`
+are gone from Docker Hub), so `docker compose up` builds `mosip-collab/minio:local`
+from MinIO's open-source code ([`minio/Dockerfile`](minio/Dockerfile)). The first
+build takes a few minutes. The same image provides `mc` for `restore-minio.sh` and
+`verify.sh`.
+
 The dumps are **plain-text `pg_dump` output**, not custom format, so they are
 replayed with `psql -f`; `pg_restore` cannot read them. They open with a
 `\restrict` token, which requires psql **≥ 15.14** — the `postgres:15` image is

@@ -63,7 +63,7 @@ public class IdRepositoryStep {
                         DatashareUrl d = DatashareUrl.parse(url);
                         if (d != null) n += store.deleteObject(d.bucket(), d.objectKey());
                     }
-                    credential.update(
+                    n += credential.update(
                             "DELETE FROM credential.credential_transaction WHERE id = ?", reqId);
                 }
             }

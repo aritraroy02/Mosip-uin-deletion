@@ -55,10 +55,10 @@ public class ResidentStep {
                 for (EventRow r : rows) {
                     DatashareUrl d = DatashareUrl.parse(r.referenceLink());
                     if (d != null) {
-                        store.deleteObject(d.bucket(), d.objectKey());
+                        affected += store.deleteObject(d.bucket(), d.objectKey());
                     }
                     if (r.credentialRequestId() != null) {
-                        credential.update(
+                        affected += credential.update(
                                 "DELETE FROM credential.credential_transaction WHERE id = ?",
                                 r.credentialRequestId());
                     }

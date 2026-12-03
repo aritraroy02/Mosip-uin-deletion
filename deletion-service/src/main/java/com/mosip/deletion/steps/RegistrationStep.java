@@ -233,7 +233,7 @@ public class RegistrationStep {
                         n += store.deleteObject(d.bucket(), d.objectKey());
                     }
                 }
-                credential.update("DELETE FROM credential.credential_transaction WHERE id = ?", refId);
+                n += credential.update("DELETE FROM credential.credential_transaction WHERE id = ?", refId);
             }
         }
         return n;

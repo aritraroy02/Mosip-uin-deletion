@@ -24,7 +24,14 @@
 # combination is the only reliably-working state. The DBs, redis and
 # mock-identity-system are left as normal `up -d` (they restart fine and their
 # data persists in Docker volumes).
+#
+#   .\start-all.ps1                      # everything, and register the seeded
+#                                        # residents as mock eSignet logins
+#   .\start-all.ps1 -SkipMockIdentities  # everything, but leave the mock
+#                                        # eSignet logins exactly as they are
 # ---------------------------------------------------------------------------
+
+param([switch]$SkipMockIdentities)
 
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
@@ -41,6 +48,14 @@ $deletionCompose = Join-Path $repo 'docker\docker-compose.yml'
 function Invoke-Probe([string]$CommandLine) {
     cmd /c "$CommandLine >nul 2>&1"
     return $LASTEXITCODE
+}
+
+# A terminal opened before Docker Desktop was installed (or one inherited from an
+# editor started then) has no docker on PATH, so every docker call below would
+# fail with "not recognized". Add Docker's own bin folder when that happens.
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    $dockerBin = 'C:\Program Files\Docker\Docker\resources\bin'
+    if (Test-Path $dockerBin) { $env:Path = "$dockerBin;$env:Path" }
 }
 
 function Test-DockerUp {
@@ -116,7 +131,25 @@ docker compose -f $esignetCompose exec -T database `
     psql -U postgres -d mosip_mockidentitysystem -c 'TRUNCATE mockidentitysystem.key_alias; TRUNCATE mockidentitysystem.key_store;' | Out-Null
 Write-Host '   force-recreating esignet + oidc-ui + mock-identity from clean image'
 docker compose -f $esignetCompose up -d --force-recreate esignet esignet-ui mock-identity-system | Out-Null
-Wait-Url 'http://localhost:8088/v1/esignet/actuator/health' 60 'eSignet 8088' | Out-Null
+$esignetUp = Wait-Url 'http://localhost:8088/v1/esignet/actuator/health' 60 'eSignet 8088'
+if (-not $esignetUp) {
+    # Almost always "KER-KMA-004 No such alias": a container that ran in between
+    # (an overlapping start, an interrupted run) left key_alias rows whose keys
+    # died with it. Remove the container, clear its key tables again and start it
+    # exactly once, with nothing else starting containers at the same time.
+    Write-Host '   eSignet did not come up; clearing its keys and starting it once more'
+    docker compose -f $esignetCompose rm -sf esignet esignet-ui | Out-Null
+    docker compose -f $esignetCompose exec -T database `
+        psql -U postgres -d mosip_esignet -c 'TRUNCATE esignet.key_alias; TRUNCATE esignet.key_store;' | Out-Null
+    docker compose -f $esignetCompose up -d esignet | Out-Null
+    $esignetUp = Wait-Url 'http://localhost:8088/v1/esignet/actuator/health' 90 'eSignet 8088'
+    if (-not $esignetUp) {
+        Write-Host '   eSignet is still down. Its last errors:'
+        # through cmd.exe so the container's stderr never becomes a PowerShell error
+        cmd /c 'docker logs --tail 200 docker-compose-esignet-1 2>&1' |
+            Select-String -Pattern 'Exception|ERROR' | Select-Object -Last 3
+    }
+}
 # oidc-ui waits for eSignet to be healthy. On a cold start (Docker just booted)
 # eSignet can take longer than compose waits, leaving oidc-ui created but never
 # started. Now that eSignet is up, start it if needed; if it already runs this
@@ -139,7 +172,11 @@ Get-Content (Join-Path $repo 'collab-ui\local-dev\keys\register-client.sql') |
 # eSignet caches client details in redis for a day, and redis survives restarts,
 # so drop the cached copy or a changed client name/logo would not show up.
 Invoke-Probe 'docker exec redis-server redis-cli DEL esignet:clientdetails::mosip-collab-delete-uin-client' | Out-Null
-python (Join-Path $repo 'seed\load_mock_identities.py') | Out-Null
+if ($SkipMockIdentities) {
+    Write-Host '   mock eSignet logins left as they are (-SkipMockIdentities)'
+} else {
+    python (Join-Path $repo 'seed\load_mock_identities.py') | Out-Null
+}
 
 # 4. Host services (each in its own visible window) ------------------------
 Write-Host '==> [4/6] host services (deletion 8096, admin 8090)'
